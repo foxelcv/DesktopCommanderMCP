@@ -1273,6 +1273,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         [hint]: what to do next. A process may print only when it finishes: after repeated empty
                         reads, check the listed files or pass wait_until="exit" instead of polling again.
                         - 'wait_until': "output" (default) or "exit" (wait for the exit, ignoring output)
+                        - Every wait stops at the per-call limit (50s; the server operator may change it with the
+                          DESKTOP_COMMANDER_MAX_PROCESS_WAIT_MS env var); capped=true then says so and the process keeps running.
                         - 'until_pattern': wait until this regex matches output not yet returned (e.g. "Listening on|ERROR");
                           'until_file' (+ optional 'until_file_contains' regex): wait until that file exists / contains a match.
                           Ends at the match, the exit, or the per-call limit (then call the same again); use these

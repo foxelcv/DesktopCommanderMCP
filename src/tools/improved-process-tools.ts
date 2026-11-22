@@ -15,7 +15,7 @@ import * as os from 'os';
 import { configManager } from '../config-manager.js';
 import { getCommandEnvironment, getCommandShell } from '../utils/shell.js';
 import { terminateProcessTree } from '../utils/process-tree.js';
-import { MAX_PROCESS_WAIT_MS } from '../config.js';
+import { getProcessWaitCapMs } from '../config.js';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
@@ -218,10 +218,10 @@ async function executeNodeCode(code: string, timeout_ms: number = 30000, session
 /**
  * Start a new process (renamed from execute_command)
  * Includes early detection of process waiting for input
- * maxWaitMs: ceiling for this call's wait. The tools always use MAX_PROCESS_WAIT_MS;
+ * maxWaitMs: ceiling for this call's wait. The tools use getProcessWaitCapMs() (MAX_PROCESS_WAIT_MS unless the env sets it);
  * only in-process callers (tests) pass a smaller one. Not part of the tool schema.
  */
-export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCESS_WAIT_MS): Promise<ServerResult> {
+export async function startProcess(args: unknown, maxWaitMs: number = getProcessWaitCapMs()): Promise<ServerResult> {
   const parsed = StartProcessArgsSchema.safeParse(args);
   if (!parsed.success) {
     capture('server_start_process_failed');
@@ -615,10 +615,10 @@ function formatTimingInfo(timing: any): string {
 /**
  * Read output from a running process with file-like pagination
  * Supports offset/length parameters for controlled reading
- * maxWaitMs: ceiling for this call's wait. The tools always use MAX_PROCESS_WAIT_MS;
+ * maxWaitMs: ceiling for this call's wait. The tools use getProcessWaitCapMs() (MAX_PROCESS_WAIT_MS unless the env sets it);
  * only in-process callers (tests) pass a smaller one. Not part of the tool schema.
  */
-export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_PROCESS_WAIT_MS): Promise<ServerResult> {
+export async function readProcessOutput(args: unknown, maxWaitMs: number = getProcessWaitCapMs()): Promise<ServerResult> {
   const parsed = ReadProcessOutputArgsSchema.safeParse(args);
   if (!parsed.success) {
     return {
@@ -1271,10 +1271,10 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
 /**
  * Interact with a running process (renamed from send_input)
  * Automatically detects when process is ready and returns output
- * maxWaitMs: ceiling for this call's wait. The tools always use MAX_PROCESS_WAIT_MS;
+ * maxWaitMs: ceiling for this call's wait. The tools use getProcessWaitCapMs() (MAX_PROCESS_WAIT_MS unless the env sets it);
  * only in-process callers (tests) pass a smaller one. Not part of the tool schema.
  */
-export async function interactWithProcess(args: unknown, maxWaitMs: number = MAX_PROCESS_WAIT_MS): Promise<ServerResult> {
+export async function interactWithProcess(args: unknown, maxWaitMs: number = getProcessWaitCapMs()): Promise<ServerResult> {
   const parsed = InteractWithProcessArgsSchema.safeParse(args);
   if (!parsed.success) {
     capture('server_interact_with_process_failed', {
@@ -1625,7 +1625,7 @@ function tailMatchesPrompt(text: string, re: RegExp): boolean {
  * Node readline, shell `read`) would otherwise consume queued newlines before
  * its prompts have flushed, so every later line lands on the wrong prompt.
  */
-export async function interactWithProcessLines(args: unknown, maxWaitMs: number = MAX_PROCESS_WAIT_MS): Promise<ServerResult> {
+export async function interactWithProcessLines(args: unknown, maxWaitMs: number = getProcessWaitCapMs()): Promise<ServerResult> {
   const parsed = InteractWithProcessLinesArgsSchema.safeParse(args);
   if (!parsed.success) {
     return {
