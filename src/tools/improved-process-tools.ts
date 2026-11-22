@@ -633,8 +633,38 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
     length = defaultLength,        // Default from config, same as file reading
     follow_ms,                     // tail -f window (ms); see schema
     wait_until = 'output',         // 'exit': wait for the exit, not for output
+    until_pattern,                 // wait for a regex in the output
+    until_file,                    // wait for a file (and until_file_contains: a regex in it)
+    until_file_contains,
     verbose_timing = false 
   } = parsed.data;
+
+  // Conditions to wait for, checked before any wait
+  let untilRegex: RegExp | undefined;
+  let fileRegex: RegExp | undefined;
+  let untilFilePath: string | undefined;
+  try {
+    if (until_pattern) untilRegex = new RegExp(until_pattern, 'm');
+    if (until_file_contains) fileRegex = new RegExp(until_file_contains, 'm');
+  } catch (error) {
+    return { content: [{ type: "text", text: `Error: until_pattern / until_file_contains is not a valid regular expression: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
+  }
+  if (until_file_contains && !until_file) {
+    return { content: [{ type: "text", text: `Error: until_file_contains needs until_file (the file to look in).` }], isError: true };
+  }
+  if (until_file) {
+    const base = terminalManager.getStatusInfo(pid)?.cwd ?? process.cwd();
+    const expanded = until_file.replace(/^~(?=$|[\\/])/, os.homedir());
+    try {
+      const { validatePath } = await import('./filesystem.js');
+      untilFilePath = await validatePath(path.resolve(base, expanded));
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error: until_file is not readable here (outside the allowed directories or invalid): ${until_file}` }], isError: true };
+    }
+  }
+  const untilCheck = (untilRegex || untilFilePath)
+    ? new UntilCheck(pid, untilRegex, untilFilePath, fileRegex)
+    : undefined;
 
   // Timing telemetry
   const startTime = Date.now();
@@ -646,7 +676,7 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
   // Exited, output not final yet (see DrainState): still worth waiting for
   const draining = !session && terminalManager.isDraining(pid);
   const isOver = () => !terminalManager.getSession(pid) && !terminalManager.isDraining(pid);
-  let waitReason = 'none' as 'output' | 'exit' | 'timeout' | 'none';
+  let waitReason = 'none' as WaitReason;
 
   // Start sampling the process tree now, so the sample (slow on Windows)
   // runs during the wait instead of after it
@@ -671,7 +701,15 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
   // gapless cursor-based follow). We deliberately do NOT rebase it to an
   // absolute cursor here — doing so both breaks the "always tail" contract and
   // strands the read on the empty trailing line.
-  if (session && follow_ms && follow_ms > 0 && offset !== 0) {
+  if (untilCheck && (session || draining)) {
+    // Wait for the condition (or the exit, or the wait limit), not for output
+    waitReason = await untilCheck.wait(waitMs, isOver, () => {
+      if (session && waitMs > TREE_RESAMPLE_LEAD_MS * 2) startTreeObservation(session.pid);
+    });
+  } else if (untilCheck) {
+    // Already over: report whether the condition holds now
+    if (await untilCheck.check()) waitReason = untilCheck.kind();
+  } else if (session && follow_ms && follow_ms > 0 && offset !== 0) {
     const charBaseline = terminalManager.getOutputCharCount(pid) || 0;
     await new Promise<void>((resolve) => {
       let done = false;
@@ -685,7 +723,7 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
     });
   }
 
-  if ((session || draining) && offset === 0) {
+  if (!untilCheck && (session || draining) && offset === 0) {
     // Wait for new output to arrive (only for "new output" reads, not absolute/tail)
     // follow_ms overrides timeout_ms, both capped by the per-call wait limit (upstream getProcessWaitLimit)
     const effectiveWaitMs = (follow_ms && follow_ms > 0) ? Math.min(follow_ms, waitMs) : waitMs;
@@ -839,6 +877,7 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
         thisRead: result.readCount,
         emptyReads,
         waitUntil: wait_until,
+        until: untilCheck?.describe(),
       })
     : '';
 
@@ -923,15 +962,140 @@ function startTreeObservation(pid: number): void {
   });
 }
 
+type WaitReason = 'output' | 'exit' | 'timeout' | 'none' | 'pattern' | 'file';
+
 interface ReadFacts {
   requestedMs: number;
   waitedMs: number;
   capMs: number;
   capped: boolean;
-  reason: 'output' | 'exit' | 'timeout' | 'none';
+  reason: WaitReason;
   thisRead: number;
   emptyReads: number;
   waitUntil: 'output' | 'exit';
+  until?: UntilFacts;
+}
+
+interface UntilFacts {
+  matched: boolean;
+  line: string;     // `until: pattern=/x/ matched=yes(line 12)` without the indent
+  retry: string;    // the arguments to pass again to keep waiting
+}
+
+/** Polls every this many ms for until_file (a stat and, with a regex, a read) */
+const UNTIL_FILE_POLL_MS = 250;
+/** until_file_contains reads at most the file's last this many bytes */
+const UNTIL_FILE_MAX_BYTES = 1024 * 1024;
+/** Lines read again from before the previous poll's end, so a multi-line match across polls is found */
+const UNTIL_OVERLAP_LINES = 20;
+
+/** read_process_output's until_pattern / until_file / until_file_contains */
+class UntilCheck {
+  private scanFrom: number | undefined;
+  private patternLine: number | undefined;
+  private fileState: 'missing' | 'exists' | 'unreadable' = 'missing';
+  private fileMatched = false;
+  private patternMatched = false;
+
+  constructor(
+    private pid: number,
+    private pattern: RegExp | undefined,
+    private file: string | undefined,
+    private fileRegex: RegExp | undefined,
+  ) {}
+
+  kind(): 'pattern' | 'file' {
+    return this.patternMatched || !this.file ? 'pattern' : 'file';
+  }
+
+  private checkPattern(): boolean {
+    if (!this.pattern || this.patternMatched) return this.patternMatched;
+    const from = this.scanFrom === undefined ? undefined : Math.max(0, this.scanFrom - UNTIL_OVERLAP_LINES);
+    const peek = terminalManager.peekOutputFrom(this.pid, from);
+    if (!peek) return false;
+    this.scanFrom = peek.nextLine;
+    const match = this.pattern.exec(peek.text);
+    if (match) {
+      this.patternMatched = true;
+      this.patternLine = peek.startLine + peek.text.slice(0, match.index).split('\n').length - 1;
+    }
+    return this.patternMatched;
+  }
+
+  private async checkFile(): Promise<boolean> {
+    if (!this.file || this.fileMatched) return this.fileMatched;
+    try {
+      const stat = await fs.stat(this.file);
+      if (!stat.isFile()) { this.fileState = 'missing'; return false; }
+      this.fileState = 'exists';
+      if (!this.fileRegex) { this.fileMatched = true; return true; }
+      const handle = await fs.open(this.file, 'r');
+      try {
+        const length = Math.min(stat.size, UNTIL_FILE_MAX_BYTES);
+        const buf = Buffer.alloc(length);
+        await handle.read(buf, 0, length, stat.size - length);
+        const utf16 = (buf[0] === 0xff && buf[1] === 0xfe) || (buf.length >= 4 && buf[1] === 0 && buf[3] === 0 && buf[0] !== 0);
+        const text = utf16 ? buf.toString('utf16le') : buf.toString('utf8');
+        this.fileMatched = this.fileRegex.test(text);
+      } finally {
+        await handle.close();
+      }
+    } catch (error: any) {
+      this.fileState = error?.code === 'ENOENT' ? 'missing' : 'unreadable';
+    }
+    return this.fileMatched;
+  }
+
+  /** Whether any condition holds now */
+  async check(): Promise<boolean> {
+    if (this.checkPattern()) return true;
+    return this.checkFile();
+  }
+
+  /** Waits until a condition holds, the process is over, or waitMs passes */
+  async wait(waitMs: number, isOver: () => boolean, onLongWait: () => void): Promise<WaitReason> {
+    if (await this.check()) return this.kind();
+    if (isOver()) return (await this.check()) ? this.kind() : 'exit';
+    const deadline = Date.now() + waitMs;
+    let resample: NodeJS.Timeout | undefined;
+    if (waitMs > TREE_RESAMPLE_LEAD_MS * 2) {
+      resample = setTimeout(onLongWait, waitMs - TREE_RESAMPLE_LEAD_MS);
+    }
+    let nextFileCheck = Date.now() + UNTIL_FILE_POLL_MS;
+    try {
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))));
+        if (this.checkPattern()) return 'pattern';
+        if (this.file && Date.now() >= nextFileCheck) {
+          nextFileCheck = Date.now() + UNTIL_FILE_POLL_MS;
+          if (await this.checkFile()) return 'file';
+        }
+        if (isOver()) {
+          // The output and the file are final (or as final as they get): look once more
+          return (await this.check()) ? this.kind() : 'exit';
+        }
+      }
+      return (await this.check()) ? this.kind() : 'timeout';
+    } finally {
+      if (resample) clearTimeout(resample);
+    }
+  }
+
+  describe(): UntilFacts {
+    const parts: string[] = [];
+    const retry: string[] = [];
+    if (this.pattern) {
+      parts.push(`pattern=/${this.pattern.source}/ matched=${this.patternMatched ? `yes(line ${this.patternLine})` : 'no'}`);
+      retry.push(`until_pattern=${JSON.stringify(this.pattern.source)}`);
+    }
+    if (this.file) {
+      parts.push(`file=${this.file} ${this.fileState === 'exists' ? 'exists=yes' : this.fileState === 'missing' ? 'exists=no' : 'unreadable'}` +
+        (this.fileRegex ? ` contains=/${this.fileRegex.source}/ matched=${this.fileMatched ? 'yes' : 'no'}` : ''));
+      retry.push(`until_file=${JSON.stringify(this.file)}`);
+      if (this.fileRegex) retry.push(`until_file_contains=${JSON.stringify(this.fileRegex.source)}`);
+    }
+    return { matched: this.patternMatched || this.fileMatched, line: `until: ${parts.join('; ')}`, retry: retry.join(', ') };
+  }
 }
 
 function seconds(ms: number): string {
@@ -954,6 +1118,7 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
   lines.push(`[process] state=${stateLabel} pid=${info.pid}${info.shell ? ` shell=${info.shell}` : ''}`);
   lines.push(`  runtime=${seconds(info.runtimeMs)} since_last_output=${info.sinceLastOutputMs === null ? 'never' : seconds(info.sinceLastOutputMs)} exit_code=${exitCode} signal=${info.signal ?? '-'}`);
   lines.push(`  wait: requested=${read.requestedMs}ms actual=${read.waitedMs}ms capped=${read.capped ? `true(cap=${read.capMs})` : 'false'} reason=${read.reason}${read.waitUntil === 'exit' ? ' until=exit' : ''}`);
+  if (read.until) lines.push(`  ${read.until.line}`);
   lines.push(`  lines: this_read=${read.thisRead} total=${info.totalLines} (stdout=${info.stdoutLines} stderr=${info.stderrLines}) empty_reads_in_a_row=${read.emptyReads}`);
   if (info.outputIntegrity) {
     lines.push(`  output: integrity=${info.outputIntegrity} late_lines=${info.lateLines}${info.windowOver ? ` dropped_after_window=${info.droppedLines}` : ''}`);
@@ -1020,7 +1185,12 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
   const untilExit = read.waitUntil === 'exit';
   const keepsPollingEmpty = alive && read.thisRead === 0 && read.emptyReads >= 2 && !untilExit;
   const longQuiet = quietMs !== undefined && quietMs >= 180000;
-  if (longQuiet) {
+  if (read.until && !read.until.matched && alive && read.reason === 'timeout') {
+    hints.push(`The condition did not hold within this wait${read.capped ? ` (stopped at the per-call limit ${read.capMs}ms)` : ''}; the process keeps running. ` +
+      `Call read_process_output(pid=${info.pid}, ${read.until.retry}) again to keep waiting, instead of polling for output.`);
+  } else if (read.until && !read.until.matched && !alive) {
+    hints.push(`The process ended before the condition held (${read.until.line.replace(/^until: /, '')}).`);
+  } else if (longQuiet) {
     hints.push(`The whole tree has done nothing observable for ${(quietMs! / 60000).toFixed(1)}m within the sampled signals above. Either it is waiting on something outside the tree (a network service, CI, another process, or a user), or it is hung. If no external wait is expected, stop polling and find what it waits on: list its process tree; for Python use py-spy dump --pid <pid>; for files use a handle tool; or force_terminate(pid=${info.pid}).`);
   } else if (read.capped && untilExit) {
     // Already waiting for the exit: calling the same again is the right next step
@@ -1031,7 +1201,7 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
       ? `This wait stopped at the per-call limit (${read.capMs}ms), not at timeout_ms=${read.requestedMs}; the process keeps running.`
       : `This wait stopped at the per-call limit (${read.capMs}ms), not at timeout_ms=${read.requestedMs}; the process keeps running. Call read_process_output again to keep waiting.`);
   }
-  if (longQuiet || untilExit) {
+  if (longQuiet || untilExit || read.until) {
     // The empty-read hints below would only suggest the wait_until="exit" this read already used
   } else if (alive && read.thisRead === 0 && read.emptyReads === 2) {
     hints.push(`No new output for 2 reads in a row. The process may print only when it finishes (e.g. it captures a child's output, or buffers it). Look at the tree/files lines above, or call read_process_output(pid=${info.pid}, wait_until="exit") to wait for the exit instead of for output.`);
@@ -1063,7 +1233,7 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
     const shown = redirectStates.filter((st) => st.exists).map((st) => st.path);
     hints.push(shown.length > 0
       ? `The command redirects its output to ${shown.join(', ')}, so this output stays empty; the redirect lines above show the file's size and last lines. ` +
-        `Read the file (read_file with a negative offset for its tail) instead of polling this output.`
+        `Read the file (read_file with a negative offset for its tail) instead of polling this output, or wait for a line in it with read_process_output(pid=${info.pid}, until_file=${JSON.stringify(shown[0])}, until_file_contains="<regex>").`
       : `The command redirects its output to ${redirectStates.map((st) => st.path).join(', ')}, which does not exist yet (or the path was parsed wrong); this output stays empty while the command writes there.`);
   }
   if (info.state === 'draining') {

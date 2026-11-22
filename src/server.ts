@@ -1272,6 +1272,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         [hint]: what to do next. A process may print only when it finishes: after repeated empty
                         reads, check the listed files or pass wait_until="exit" instead of polling again.
                         - 'wait_until': "output" (default) or "exit" (wait for the exit, ignoring output)
+                        - 'until_pattern': wait until this regex matches output not yet returned (e.g. "Listening on|ERROR");
+                          'until_file' (+ optional 'until_file_contains' regex): wait until that file exists / contains a match.
+                          Ends at the match, the exit, or the per-call limit (then call the same again); use these
+                          instead of sleep-and-poll loops. Shown as an until: line in the status block.
 
                         ${CMD_PREFIX_DESCRIPTION}`,
                 inputSchema: zodToJsonSchema(ReadProcessOutputArgsSchema),

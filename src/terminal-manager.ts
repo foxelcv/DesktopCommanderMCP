@@ -996,6 +996,19 @@ export class TerminalManager {
   }
 
   /**
+   * Output text from line `fromLine` (default: the default read's position) to
+   * the end, without moving the read position; `nextLine` is where a poller
+   * continues (the last, possibly unfinished, line is read again).
+   */
+  peekOutputFrom(pid: number, fromLine?: number): { text: string; startLine: number; nextLine: number } | null {
+    const session = this.sessions.get(pid) ?? this.completedSessions.get(pid)?.session;
+    if (!session) return null;
+    const lines = session.outputLines;
+    const start = Math.max(0, Math.min(fromLine ?? session.lastReadIndex, lines.length));
+    return { text: lines.slice(start).join('\n'), startLine: start, nextLine: Math.max(start, lines.length - 1) };
+  }
+
+  /**
    * Total chars emitted by a process since start (evicted + retained),
    * monotonically increasing. O(1). Used by read_process_output's follow_ms:
    * a line count only moves on a COMPLETE new line, so `\r` progress bars and

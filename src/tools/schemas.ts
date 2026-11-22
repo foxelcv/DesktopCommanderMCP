@@ -75,6 +75,15 @@ export const ReadProcessOutputArgsSchema = z.object({
   // output and wait for the process to exit (offset=0 reads; still bounded by
   // the per-call wait limit).
   wait_until: z.enum(['output', 'exit']).optional(),
+  // Wait for a condition instead of for any output (still bounded by the
+  // per-call wait limit; the process exiting also ends the wait):
+  // until_pattern: a regex (JavaScript source, multiline) matched against the
+  // output a default read has not returned yet;
+  // until_file: a file (relative to the process cwd) that must exist, and with
+  // until_file_contains, contain a match of that regex (its last 1MB is read).
+  until_pattern: z.string().optional(),
+  until_file: z.string().optional(),
+  until_file_contains: z.string().optional(),
   verbose_timing: z.boolean().optional(),
 });
 
