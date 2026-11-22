@@ -4,6 +4,7 @@ import {
 } from '../terminal-manager.js';
 import { treeSampler, formatTreeLine, scanChangedFiles, formatFileLines, observeQuiet, formatOrphanLine, shellsOnlyIdle, type FileScanResult, type TreeSample } from '../utils/process-activity.js';
 import { commandManager, type UnseenProgram } from '../command-manager.js';
+import { startProgressHeartbeat } from '../utils/tool-progress.js';
 import { findRedirectTargets, inspectRedirectTarget, formatRedirectLines, type RedirectFileState } from '../utils/redirect-targets.js';
 import { StartProcessArgsSchema, ReadProcessOutputArgsSchema, InteractWithProcessArgsSchema, InteractWithProcessLinesArgsSchema, ForceTerminateArgsSchema, ListSessionsArgsSchema } from './schemas.js';
 import { capture } from "../utils/capture.js";
@@ -357,6 +358,10 @@ export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCES
   }
 
   const startsDetached = STARTS_DETACHED.test(commandToRunEffective);
+  const startWaitMs = getProcessWaitLimit(parsed.data.timeout_ms, maxWaitMs).waitMs;
+  const stopProgress = startProgressHeartbeat(
+    (elapsed) => `start_process: waiting for initial output, ${Math.round(elapsed / 1000)}s of ${Math.round(startWaitMs / 1000)}s`,
+    startWaitMs);
   const result = await terminalManager.executeCommand(
     commandToRunEffective,
     parsed.data.timeout_ms,
@@ -369,7 +374,7 @@ export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCES
     // tree right away (and once more shortly after), while the intermediate
     // parent is still alive, so the detached process can be found later
     startsDetached ? (pid) => observeEarly(pid) : undefined
-  );
+  ).finally(stopProgress);
   if (startsDetached && result.pid > 0) terminalManager.setStartsDetached(result.pid);
 
   // Detect a recurring AI anti-pattern: `cmd /c timeout /t N`. timeout.exe
@@ -701,6 +706,14 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
   // gapless cursor-based follow). We deliberately do NOT rebase it to an
   // absolute cursor here — doing so both breaks the "always tail" contract and
   // strands the read on the empty trailing line.
+  // Signs of life for the client while this read waits (progress notifications, when asked for)
+  const waitLabel = untilCheck ? 'condition' : (follow_ms && follow_ms > 0 ? 'follow' : wait_until);
+  const stopProgress = startProgressHeartbeat((elapsed) => {
+    const lines = terminalManager.getOutputLineCount(pid);
+    return `read_process_output pid=${pid}: waiting (${waitLabel}), ${Math.round(elapsed / 1000)}s of ${Math.round(waitMs / 1000)}s` +
+      (lines !== null ? `, ${Math.max(0, lines - 1)} lines so far` : '');
+  }, waitMs);
+  try {
   if (untilCheck && (session || draining)) {
     // Wait for the condition (or the exit, or the wait limit), not for output
     waitReason = await untilCheck.wait(waitMs, isOver, () => {
@@ -791,6 +804,9 @@ export async function readProcessOutput(args: unknown, maxWaitMs: number = MAX_P
     };
 
     await waitForOutput();
+  }
+  } finally {
+    stopProgress();
   }
 
   // Read output with pagination. offset<0 is a true tail of the current

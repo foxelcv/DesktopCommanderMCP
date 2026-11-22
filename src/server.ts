@@ -1,3 +1,4 @@
+import { progressSenderFromRequest, runWithProgressSender } from './utils/tool-progress.js';
 import path from 'path';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
@@ -1580,7 +1581,13 @@ function stillLoading(filePath: unknown, action: FileAction, options?: { isPdf?:
     return error === undefined ? undefined : { content: [{ type: 'text', text: `Error: ${error}` }], isError: true };
 }
 
-server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest): Promise<ServerResult> => {
+server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest, extra): Promise<ServerResult> => {
+    // Progress notifications for long process waits, when the client asked for them (see tool-progress.ts)
+    const progress = progressSenderFromRequest(request.params._meta as any, extra?.sendNotification as any);
+    return runWithProgressSender(progress, () => handleToolCall(request));
+});
+
+function handleToolCall(request: CallToolRequest): Promise<ServerResult> {
     const args = request.params.arguments;
     // Calls fired programmatically by the widget UIs (file preview, config
     // editor) carry origin:'ui'. They are real tool executions but not agent
@@ -1598,7 +1605,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
         }
         return handleCallToolRequest(request);
     });
-});
+}
 
 /** The values of the tool arguments that hold paths (path, paths, file_path, outputPath, source, destination, shell, ...). */
 function pathArguments(args: unknown): unknown[] {

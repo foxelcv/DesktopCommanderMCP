@@ -326,7 +326,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
   /**
    * Send a progress notification (useful for long-running operations)
    */
-  public sendProgress(token: string, value: number, total?: number) {
+  public sendProgress(token: string | number, progress: number, total?: number, message?: string) {
     // Don't send progress before initialization - would break MCP protocol
     if (!this.isInitialized) {
       return;
@@ -337,9 +337,11 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         jsonrpc: "2.0" as const,
         method: "notifications/progress",
         params: {
+          // Spec field names: progress (not value); total and message optional
           progressToken: token,
-          value: value,
-          ...(total && { total })
+          progress,
+          ...(total !== undefined && { total }),
+          ...(message !== undefined && { message })
         }
       };
       
@@ -352,7 +354,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: "info",
           logger: "desktop-commander",
-          data: `Progress ${token}: ${value}${total ? `/${total}` : ''}`
+          data: `Progress ${token}: ${progress}${total !== undefined ? `/${total}` : ''}`
         }
       };
       this.originalStdoutWrite.call(process.stdout, JSON.stringify(fallbackNotification) + '\n');
