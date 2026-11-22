@@ -69,6 +69,7 @@ interface ManagedSession extends TerminalSession {
   watchPaths?: string[];                          // Validated folders read_process_output scans for changed files
   redirectTargets?: string[];                     // Files the command redirects its output to (see redirect-targets.ts)
   redirectSizes?: Map<string, number>;            // Their sizes at the previous read that looked, for grew=
+  startsDetached?: boolean;                       // The command looks like it starts a process that outlives its parent
   drain?: DrainState;                             // Set at exit
   termination?: Promise<boolean>;  // The forceTerminate in progress (or done); calls meanwhile await it, a failed one is dropped
 }
@@ -138,6 +139,7 @@ export interface ProcessStatusInfo {
   watchPaths?: string[];
   redirectTargets?: string[];
   redirectSizes?: Map<string, number>;
+  startsDetached?: boolean;
 }
 
 /** Outcome of forceTerminate */
@@ -262,7 +264,7 @@ export class TerminalManager {
     }
   }
   
-  async executeCommand(command: string, timeoutMs: number = DEFAULT_COMMAND_TIMEOUT, shell?: string, collectTiming: boolean = false, maxWaitMs: number = MAX_PROCESS_WAIT_MS, cwd?: string, envOverrides?: Record<string, string>): Promise<ProcessStartResult> {
+  async executeCommand(command: string, timeoutMs: number = DEFAULT_COMMAND_TIMEOUT, shell?: string, collectTiming: boolean = false, maxWaitMs: number = MAX_PROCESS_WAIT_MS, cwd?: string, envOverrides?: Record<string, string>, onSpawn?: (pid: number) => void): Promise<ProcessStartResult> {
     let config: ServerConfig = {};
     try {
       config = await configManager.getConfig();
@@ -390,6 +392,9 @@ export class TerminalManager {
     this.sessions.set(childProcess.pid, session);
     // A reused pid: the evicted record was another process
     this.evictedSessions.delete(childProcess.pid);
+    if (onSpawn) {
+      try { onSpawn(childProcess.pid); } catch { /* an observer must not break the start */ }
+    }
 
     // Timing telemetry
     const startTime = Date.now();
@@ -1253,6 +1258,12 @@ export class TerminalManager {
     }
   }
 
+  /** The command looks like it starts a process meant to outlive its parent (see the inherited-handle hint) */
+  setStartsDetached(pid: number): void {
+    const session = this.sessions.get(pid) ?? this.completedSessions.get(pid)?.session;
+    if (session) session.startsDetached = true;
+  }
+
   /**
    * Count a read: returns how many reads in a row (this one included)
    * returned no lines; a read that returned lines resets it to 0.
@@ -1302,7 +1313,8 @@ export class TerminalManager {
       cwd: session.cwd,
       watchPaths: session.watchPaths,
       redirectTargets: session.redirectTargets,
-      redirectSizes: session.redirectSizes
+      redirectSizes: session.redirectSizes,
+      startsDetached: session.startsDetached
     };
   }
 

@@ -23,7 +23,48 @@ export interface TreeSample {
   at: number;                 // When the sample was taken (ms epoch)
   rootPid: number;
   processes: TreeProcess[];   // The root and its descendants; empty when the root is gone
+  orphans?: TreeProcess[];    // Started under the root (seen in its tree, or their parent was), now outside it
   error?: string;             // Set when the sample could not be taken
+}
+
+/** Processes a sampler remembers having seen in a tree: pid -> name (bounded) */
+export type KnownProcesses = Map<number, string>;
+const MAX_KNOWN_PROCESSES = 512;
+
+/**
+ * Processes that were started under the root but no longer hang from it: their
+ * parent exited, so the OS tree (ppid links) no longer reaches them. A process
+ * counts when it was itself seen in the tree (same pid and name), or when its
+ * parent was and that parent is gone; their descendants count too. A best-effort
+ * clue: a process that started and lost its parent between two samples is not
+ * seen, and a reused pid can mislead.
+ */
+export function findOrphans(all: TreeProcess[], tree: TreeProcess[], known: KnownProcesses): TreeProcess[] {
+  const inTree = new Set(tree.map((proc) => proc.pid));
+  const alive = new Set(all.map((proc) => proc.pid));
+  const seeds = all.filter((proc) => !inTree.has(proc.pid) && proc.pid !== proc.ppid && (
+    known.get(proc.pid) === proc.name || (known.has(proc.ppid) && !alive.has(proc.ppid))));
+  const result: TreeProcess[] = [];
+  const seen = new Set<number>();
+  for (const seed of seeds) {
+    for (const proc of descendantsOf(all, seed.pid)) {
+      if (inTree.has(proc.pid) || seen.has(proc.pid)) continue;
+      seen.add(proc.pid);
+      result.push(proc);
+    }
+  }
+  return result;
+}
+
+function remember(known: KnownProcesses, processes: TreeProcess[]): void {
+  for (const proc of processes) {
+    known.delete(proc.pid);
+    known.set(proc.pid, proc.name);
+  }
+  while (known.size > MAX_KNOWN_PROCESSES) {
+    const oldest = known.keys().next().value as number;
+    known.delete(oldest);
+  }
 }
 
 const SAMPLE_COMMAND_TIMEOUT_MS = 10_000;
@@ -87,10 +128,16 @@ export function descendantsOf(all: TreeProcess[], rootPid: number): TreeProcess[
   return result;
 }
 
-export async function sampleProcessTree(rootPid: number): Promise<TreeSample> {
+export async function sampleProcessTree(rootPid: number, known?: KnownProcesses): Promise<TreeSample> {
   const at = Date.now();
   try {
-    return { at, rootPid, processes: descendantsOf(await listAllProcesses(), rootPid) };
+    const all = await listAllProcesses();
+    const processes = descendantsOf(all, rootPid);
+    if (!known) return { at, rootPid, processes };
+    const orphans = findOrphans(all, processes, known);
+    remember(known, processes);
+    remember(known, orphans);
+    return { at, rootPid, processes, orphans };
   } catch (error) {
     return { at, rootPid, processes: [], error: error instanceof Error ? error.message : String(error) };
   }
@@ -102,14 +149,16 @@ export async function sampleProcessTree(rootPid: number): Promise<TreeSample> {
  * when its wait begins, so on Windows (Get-CimInstance takes ~0.5-1s) the
  * sample usually finishes during the wait instead of after it.
  */
+interface SamplerEntry { previous?: TreeSample; last?: TreeSample; inflight?: Promise<TreeSample>; known: KnownProcesses }
+
 class TreeSampler {
-  private entries = new Map<number, { previous?: TreeSample; last?: TreeSample; inflight?: Promise<TreeSample> }>();
+  private entries = new Map<number, SamplerEntry>();
 
   start(pid: number): Promise<TreeSample> {
-    const entry = this.entries.get(pid) ?? {};
+    const entry: SamplerEntry = this.entries.get(pid) ?? { known: new Map() };
     this.entries.set(pid, entry);
     if (!entry.inflight) {
-      entry.inflight = sampleProcessTree(pid).then((sample) => {
+      entry.inflight = sampleProcessTree(pid, entry.known).then((sample) => {
         entry.inflight = undefined;
         // Keep failed samples too: an old successful pair is not current quiet evidence.
         entry.previous = entry.last;
@@ -215,6 +264,41 @@ export function formatTreeLine(previous: TreeSample | undefined, last: TreeSampl
   }
   const age = ((now - last.at) / 1000).toFixed(1);
   return `tree: ${last.processes.length} procs (${shown}${more}) ${cpu} sampled=${age}s_ago`;
+}
+
+/** `orphans: N ...` for the status block, or undefined when there are none */
+export function formatOrphanLine(last: TreeSample | undefined): string | undefined {
+  const orphans = last?.orphans;
+  if (!orphans || orphans.length === 0) return undefined;
+  const shown = orphans.slice(0, 6).map((proc) => `${proc.name} ${proc.pid} (parent ${proc.ppid})`).join(', ');
+  const more = orphans.length > 6 ? `, +${orphans.length - 6} more` : '';
+  return `orphans: ${orphans.length} started under this process, now outside its tree (parent exited): ${shown}${more}`;
+}
+
+const SHELL_NAMES = /^(?:sh|bash|dash|zsh|ksh|mksh|fish|ash|busybox|pwsh|powershell|cmd|conhost)(?:\.exe)?$/i;
+
+/**
+ * The tree is only shells (no program doing work: a shell, or a subshell
+ * waiting on a $(...) capture) and used (almost) no CPU between the last two
+ * samples. A shell in that state that has not exited is often waiting on a
+ * pipe that a process it started still holds (an inherited handle); it may
+ * also just run a shell builtin that waits (Start-Sleep, Read-Host), so this
+ * is a clue for a hint, never a verdict. Unknown CPU or a failed sample is
+ * never "idle".
+ */
+export function shellsOnlyIdle(previous: TreeSample | undefined, last: TreeSample | undefined): boolean {
+  if (!previous || !last || previous.error || last.error) return false;
+  if (last.processes.length === 0 || previous.processes.length !== last.processes.length) return false;
+  const before = new Map(previous.processes.map((proc) => [proc.pid, proc.cpuMs]));
+  const span = last.at - previous.at;
+  if (span <= 0) return false;
+  let delta = 0;
+  for (const proc of last.processes) {
+    const was = before.get(proc.pid);
+    if (!SHELL_NAMES.test(proc.name) || proc.cpuMs === null || was === null || was === undefined || proc.cpuMs < was) return false;
+    delta += proc.cpuMs - was;
+  }
+  return delta <= Math.max(span * TREE_ACTIVITY_CPU_RATIO, 20);
 }
 
 export interface ChangedFile {

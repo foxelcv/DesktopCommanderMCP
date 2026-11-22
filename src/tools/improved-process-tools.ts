@@ -2,7 +2,7 @@ import {
   terminalManager, MAX_BUFFERED_OUTPUT_CHARS, getProcessWaitLimit, EXIT_CLOSE_GRACE_MS,
   type ProcessStatusInfo, type ProcessStartResult,
 } from '../terminal-manager.js';
-import { treeSampler, formatTreeLine, scanChangedFiles, formatFileLines, observeQuiet, type FileScanResult } from '../utils/process-activity.js';
+import { treeSampler, formatTreeLine, scanChangedFiles, formatFileLines, observeQuiet, formatOrphanLine, shellsOnlyIdle, type FileScanResult, type TreeSample } from '../utils/process-activity.js';
 import { commandManager, type UnseenProgram } from '../command-manager.js';
 import { findRedirectTargets, inspectRedirectTarget, formatRedirectLines, type RedirectFileState } from '../utils/redirect-targets.js';
 import { StartProcessArgsSchema, ReadProcessOutputArgsSchema, InteractWithProcessArgsSchema, InteractWithProcessLinesArgsSchema, ForceTerminateArgsSchema, ListSessionsArgsSchema } from './schemas.js';
@@ -356,6 +356,7 @@ export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCES
     }
   }
 
+  const startsDetached = STARTS_DETACHED.test(commandToRunEffective);
   const result = await terminalManager.executeCommand(
     commandToRunEffective,
     parsed.data.timeout_ms,
@@ -363,8 +364,13 @@ export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCES
     parsed.data.verbose_timing || false,
     maxWaitMs,
     resolvedCwd,
-    parsed.data.env
+    parsed.data.env,
+    // A command that starts a process meant to outlive its parent: sample the
+    // tree right away (and once more shortly after), while the intermediate
+    // parent is still alive, so the detached process can be found later
+    startsDetached ? (pid) => observeEarly(pid) : undefined
   );
+  if (startsDetached && result.pid > 0) terminalManager.setStartsDetached(result.pid);
 
   // Detect a recurring AI anti-pattern: `cmd /c timeout /t N`. timeout.exe
   // needs a real console handle that desktop-commander's piped stdio shell
@@ -894,6 +900,19 @@ const TREE_RESAMPLE_LEAD_MS = 2000;
 /** Part of it the file scan may use; the tree sample runs alongside */
 const FILE_SCAN_BUDGET_MS = 150;
 
+/** Commands that commonly start a process which outlives its parent (and may inherit its pipes) */
+const STARTS_DETACHED = /\$\(|\bStart-Process\b|\bstart\s+(?:\/b\b|"|\w)|\bnohup\b|\bsetsid\b|\bdisown\b|&\s*(?:$|[;)]|\becho\b)|\bStart-Job\b|\bInvoke-WmiMethod\b/i;
+/** Second early tree sample, after the first (~0.5-1s on Windows) */
+const EARLY_RESAMPLE_MS = 1500;
+
+function observeEarly(pid: number): void {
+  startTreeObservation(pid);
+  const timer = setTimeout(() => {
+    if (terminalManager.getSession(pid)) startTreeObservation(pid);
+  }, EARLY_RESAMPLE_MS);
+  timer.unref?.();
+}
+
 /** Account for every completed pair, including the sample at the beginning of a read. */
 function startTreeObservation(pid: number): void {
   void treeSampler.start(pid).then(() => {
@@ -943,6 +962,9 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
   // Clues: only when they can explain silence (nothing returned, or the process ended)
   const wantClues = read.thisRead === 0 || !alive;
   let quietMs: number | undefined;
+  let orphanLine: string | undefined;
+  let aloneIdle = false;
+  let lastSample: TreeSample | undefined;
   if (wantClues) {
     const scanDeadline = observeStart + FILE_SCAN_BUDGET_MS;
     const watched = Boolean(info.watchPaths && info.watchPaths.length > 0);
@@ -960,6 +982,9 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
       }
       const latest = treeSampler.latest(info.pid);
       treeLine = formatTreeLine(latest.previous, latest.last, latest.pending);
+      orphanLine = formatOrphanLine(latest.last);
+      aloneIdle = shellsOnlyIdle(latest.previous, latest.last);
+      lastSample = latest.last;
     } else {
       treeSampler.forget(info.pid);
     }
@@ -972,6 +997,7 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
       }
     }
     if (treeLine) lines.push(`  ${treeLine}`);
+    if (orphanLine) lines.push(`  ${orphanLine}`);
     for (const fileLine of formatFileLines(scan, watched)) lines.push(`  ${fileLine}`);
   }
 
@@ -1015,6 +1041,22 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
       `check the files listed above (changed since the process started; not confirmed to be written by it), ` +
       `call read_process_output(pid=${info.pid}, wait_until="exit") to wait for the exit, ` +
       `and use force_terminate only if the run clearly exceeds its expected duration. Low CPU does not mean it is stuck: it may be waiting on the network or a child process.`
+    );
+  }
+  // A shell that is alone, idle and not exited: most likely blocked on a pipe
+  // that a process it started (and that left its tree) inherited. Hint only.
+  const silentFor = info.sinceLastOutputMs ?? info.runtimeMs;
+  const orphans = lastSample?.orphans ?? [];
+  if (alive && aloneIdle && (orphans.length > 0 || info.startsDetached) && read.thisRead === 0 && info.runtimeMs >= 3000 && silentFor >= 2000) {
+    hints.push(
+      `The process (pid ${info.pid}) runs only shells, which used no CPU between the last two samples, yet it has not exited. ` +
+      `It is likely waiting on a pipe that a process it started still holds (an inherited handle), not working: ` +
+      `e.g. Start-Process -NoNewWindow/-RedirectStandardOutput, start /b, or "cmd &" under a > / *> redirect or $(...) capture. ` +
+      (orphans.length > 0
+        ? `The orphans line above lists the process(es) started under it that still run: it ends when they end or close the handle. `
+        : `The detached process is no longer in its tree (it was not seen while its parent lived), so look for it by name. `) +
+      `Waiting longer is fine if that process is expected to finish; to avoid the wait, start it without inherited handles ` +
+      `(Start-Process without -NoNewWindow/-Redirect*, or its own start_process) and have it write its own log file.`
     );
   }
   if (redirectStates.length > 0 && read.thisRead === 0 && info.totalLines === 0) {
