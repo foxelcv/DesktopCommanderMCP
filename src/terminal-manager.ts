@@ -67,6 +67,8 @@ interface ManagedSession extends TerminalSession {
   cwd: string;                                    // Where the command runs (for the file scan)
   shell?: string;
   watchPaths?: string[];                          // Validated folders read_process_output scans for changed files
+  redirectTargets?: string[];                     // Files the command redirects its output to (see redirect-targets.ts)
+  redirectSizes?: Map<string, number>;            // Their sizes at the previous read that looked, for grew=
   drain?: DrainState;                             // Set at exit
   termination?: Promise<boolean>;  // The forceTerminate in progress (or done); calls meanwhile await it, a failed one is dropped
 }
@@ -134,6 +136,8 @@ export interface ProcessStatusInfo {
   emptyReads: number;
   cwd: string;
   watchPaths?: string[];
+  redirectTargets?: string[];
+  redirectSizes?: Map<string, number>;
 }
 
 /** Outcome of forceTerminate */
@@ -1240,6 +1244,15 @@ export class TerminalManager {
     if (session) session.watchPaths = paths;
   }
 
+  /** Files the command redirects its output to, watched by read_process_output's status block */
+  setRedirectTargets(pid: number, targets: string[]): void {
+    const session = this.sessions.get(pid) ?? this.completedSessions.get(pid)?.session;
+    if (session) {
+      session.redirectTargets = targets;
+      session.redirectSizes = new Map();
+    }
+  }
+
   /**
    * Count a read: returns how many reads in a row (this one included)
    * returned no lines; a read that returned lines resets it to 0.
@@ -1287,7 +1300,9 @@ export class TerminalManager {
       windowOver: Boolean(drain?.released),
       emptyReads: session.emptyReads ?? 0,
       cwd: session.cwd,
-      watchPaths: session.watchPaths
+      watchPaths: session.watchPaths,
+      redirectTargets: session.redirectTargets,
+      redirectSizes: session.redirectSizes
     };
   }
 

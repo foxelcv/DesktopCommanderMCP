@@ -4,6 +4,7 @@ import {
 } from '../terminal-manager.js';
 import { treeSampler, formatTreeLine, scanChangedFiles, formatFileLines, observeQuiet, type FileScanResult } from '../utils/process-activity.js';
 import { commandManager, type UnseenProgram } from '../command-manager.js';
+import { findRedirectTargets, inspectRedirectTarget, formatRedirectLines, type RedirectFileState } from '../utils/redirect-targets.js';
 import { StartProcessArgsSchema, ReadProcessOutputArgsSchema, InteractWithProcessArgsSchema, InteractWithProcessLinesArgsSchema, ForceTerminateArgsSchema, ListSessionsArgsSchema } from './schemas.js';
 import { capture } from "../utils/capture.js";
 import { ServerResult } from '../types.js';
@@ -394,6 +395,17 @@ export async function startProcess(args: unknown, maxWaitMs: number = MAX_PROCES
   }
 
   terminalManager.setWatchPaths(result.pid, watchPaths);
+  // Files the command sends its output to: their growth and tail stand in for
+  // output that never reaches the pipes (`> out.log`, `*> run.log`, Tee-Object ...)
+  try {
+    const targets = findRedirectTargets(commandToRunEffective, {
+      cwd: resolvedCwd ?? process.cwd(),
+      env: { ...process.env, ...(parsed.data.env ?? {}) },
+    });
+    if (targets.length > 0) terminalManager.setRedirectTargets(result.pid, targets);
+  } catch {
+    // A clue only: a command the parser can't read is just not watched
+  }
   // Only an explicit watch_paths entry that was refused is worth a line; a refused default cwd is silent
   if (parsed.data.watch_paths && watchRejected.length > 0) {
     antiPatternHint += `\n\nwatch_paths not watched (outside allowed directories or invalid): ${watchRejected.join(', ')}`;
@@ -963,6 +975,21 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
     for (const fileLine of formatFileLines(scan, watched)) lines.push(`  ${fileLine}`);
   }
 
+  // Redirect targets: output the command sends to files never reaches the
+  // pipes, so a growing target explains an empty read (and counts as activity)
+  let redirectStates: RedirectFileState[] = [];
+  if (info.redirectTargets && info.redirectTargets.length > 0 && wantClues) {
+    const sizes = info.redirectSizes ?? new Map<string, number>();
+    redirectStates = await Promise.all(info.redirectTargets.map((file) => inspectRedirectTarget(file, sizes.get(file))));
+    for (const state of redirectStates) {
+      if (state.exists) sizes.set(state.path, state.size);
+      if (state.mtimeMs !== undefined && state.mtimeMs >= info.startTime) {
+        info.quietActivity.lastActivityAt = Math.max(info.quietActivity.lastActivityAt, Math.min(state.mtimeMs, Date.now()));
+      }
+    }
+    for (const line of formatRedirectLines(redirectStates)) lines.push(`  ${line}`);
+  }
+
   const hints: string[] = [];
   const untilExit = read.waitUntil === 'exit';
   const keepsPollingEmpty = alive && read.thisRead === 0 && read.emptyReads >= 2 && !untilExit;
@@ -989,6 +1016,13 @@ export async function buildStatusBlock(info: ProcessStatusInfo, read: ReadFacts)
       `call read_process_output(pid=${info.pid}, wait_until="exit") to wait for the exit, ` +
       `and use force_terminate only if the run clearly exceeds its expected duration. Low CPU does not mean it is stuck: it may be waiting on the network or a child process.`
     );
+  }
+  if (redirectStates.length > 0 && read.thisRead === 0 && info.totalLines === 0) {
+    const shown = redirectStates.filter((st) => st.exists).map((st) => st.path);
+    hints.push(shown.length > 0
+      ? `The command redirects its output to ${shown.join(', ')}, so this output stays empty; the redirect lines above show the file's size and last lines. ` +
+        `Read the file (read_file with a negative offset for its tail) instead of polling this output.`
+      : `The command redirects its output to ${redirectStates.map((st) => st.path).join(', ')}, which does not exist yet (or the path was parsed wrong); this output stays empty while the command writes there.`);
   }
   if (info.state === 'draining') {
     hints.push(`The process exited but its output pipes are still open (a process it started may hold them); its output is final within ${EXIT_CLOSE_GRACE_MS}ms.`);
