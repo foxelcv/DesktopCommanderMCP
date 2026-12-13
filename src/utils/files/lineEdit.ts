@@ -20,12 +20,19 @@
  *
  * SCOPE: line-structural operations on text files. Deliberately NOT another way to do
  * string replacement -- edit_block owns that, including its fuzzy-match diagnostics.
+ *
+ * replace_range / insert: address a block by line number instead of quoting it. In real
+ * decision-card sessions, replacing lines 85..151 took six calls through a temp file and a
+ * PowerShell splice, and inserting one line after the wrong anchor took four more to undo.
+ * Both ops are anchored: the caller states the current text of the boundary line(s), so a
+ * line number that drifted after another edit is refused instead of overwriting the wrong
+ * lines.
  */
 
 import { createHash } from 'crypto';
 import { splitLines } from './markdownSection.js';
 
-export type LineOp = 'move' | 'renumber' | 'replace_pattern';
+export type LineOp = 'move' | 'renumber' | 'replace_pattern' | 'replace_range' | 'insert';
 
 export interface LineEditRequest {
     op: LineOp;
@@ -57,6 +64,17 @@ export interface LineEditRequest {
      * silently matches more than the caller believed is how bulk edits do damage.
      */
     expectedLines?: number;
+    /**
+     * replace_range / insert: the new text. Line endings are normalized to the file's own;
+     * one trailing line break is ignored. replace_range with "" deletes the range.
+     */
+    content?: string;
+    /** replace_range: current text of startLine (trailing whitespace ignored). Required. */
+    expectStart?: string;
+    /** replace_range: current text of endLine. Required when the range spans several lines. */
+    expectEnd?: string;
+    /** insert: current text of line afterLine. Required unless afterLine is 0. */
+    expectAnchor?: string;
 }
 
 export interface LineEditOutcome {
@@ -69,6 +87,8 @@ export interface LineEditOutcome {
     preview: string[];
     /** The resulting file content; undefined when ok is false. */
     content?: string;
+    /** One-line description of what changed, when "N line(s) affected" would mislead. */
+    summary?: string;
 }
 
 /** Regexes that can span or consume lines break the per-line contract. */
@@ -116,6 +136,59 @@ function buildPreview(before: string[], after: string[], limit = 12): string[] {
     return out;
 }
 
+/**
+ * Lines a caller can address. A final line break does not start another line (read_file
+ * counts the same way), so inserting "after the last line" keeps the file's final newline.
+ */
+function countableLines(lines: string[]): number {
+    return lines.length > 0 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+}
+
+function sameLine(a: string | undefined, b: string): boolean {
+    if (a === undefined) return false;
+    return a.replace(/[ \t\r]+$/, '') === b.replace(/[ \t\r]+$/, '');
+}
+
+function clip(s: string, max = 120): string {
+    return s.length > max ? `${s.slice(0, max)}...` : s;
+}
+
+/**
+ * null when line `lineNo` (1-based) reads `expected`; otherwise an error that quotes the
+ * actual line and, when the expected text sits nearby, says how far the file has shifted.
+ */
+function anchorMismatch(lines: string[], lineNo: number, expected: string, label: string): string | null {
+    const actual = lines[lineNo - 1];
+    if (sameLine(actual, expected)) return null;
+    let found = -1;
+    for (let d = 1; d <= 50 && found < 0; d++) {
+        if (sameLine(lines[lineNo - 1 - d], expected)) found = lineNo - d;
+        else if (sameLine(lines[lineNo - 1 + d], expected)) found = lineNo + d;
+    }
+    const where = found > 0
+        ? `; that text is at line ${found}, so line numbers have shifted by ${found - lineNo}`
+        : '';
+    return `${label} does not match line ${lineNo}, which reads "${clip(actual ?? '')}"${where} -- re-read and retry`;
+}
+
+/** New text as lines: CRLF/CR normalized, one trailing line break ignored. */
+function contentLines(content: string): string[] {
+    if (content === '') return [];
+    let s = content.replace(/\r\n|\r/g, '\n');
+    if (s.endsWith('\n')) s = s.slice(0, -1);
+    return s.split('\n');
+}
+
+/** Removed and added lines, each list truncated, for ops whose line counts differ. */
+function rangePreview(removed: string[], added: string[], limit = 8): string[] {
+    const out: string[] = [];
+    removed.slice(0, limit).forEach(l => out.push(`- ${l}`));
+    if (removed.length > limit) out.push(`  ... ${removed.length - limit} more removed line(s)`);
+    added.slice(0, limit).forEach(l => out.push(`+ ${l}`));
+    if (added.length > limit) out.push(`  ... ${added.length - limit} more added line(s)`);
+    return out;
+}
+
 function countDiff(a: string[], b: string[]): number {
     let n = 0;
     const max = Math.max(a.length, b.length);
@@ -134,12 +207,75 @@ export function applyLineEdit(content: string, req: LineEditRequest, lineEnding:
     const lines = splitLines(content);
     const fail = (error: string): LineEditOutcome => ({ ok: false, error, linesAffected: 0, preview: [] });
 
+    // insert addresses a gap between lines, not a range, so it skips the range check.
+    if (req.op === 'insert') {
+        const countable = countableLines(lines);
+        if (req.afterLine === undefined || !Number.isInteger(req.afterLine)) {
+            return fail('insert requires an integer afterLine (0 = top of file)');
+        }
+        if (req.afterLine < 0 || req.afterLine > countable) {
+            return fail(`afterLine ${req.afterLine} is outside 0..${countable}`);
+        }
+        if (req.content === undefined || req.content === '') return fail('insert requires non-empty content');
+        if (req.afterLine > 0) {
+            if (req.expectAnchor === undefined) {
+                return fail(
+                    'insert requires expectAnchor (the current text of line afterLine), so a line ' +
+                    'number that drifted after another edit cannot put the content in the wrong place'
+                );
+            }
+            const err = anchorMismatch(lines, req.afterLine, req.expectAnchor, 'expectAnchor');
+            if (err) return fail(err);
+        }
+        const added = contentLines(req.content);
+        const after = [...lines.slice(0, req.afterLine), ...added, ...lines.slice(req.afterLine)];
+        return {
+            ok: true,
+            linesAffected: added.length,
+            summary: `inserted ${added.length} line(s) after line ${req.afterLine}`,
+            preview: rangePreview([], added),
+            content: after.join(lineEnding),
+        };
+    }
+
     const rangeErr = clampCheck(req, lines.length);
     if (rangeErr) return fail(rangeErr);
 
     const from = req.startLine - 1;          // 0-based inclusive
     const to = req.endLine;                  // 0-based exclusive
     const before = lines.slice();
+
+    if (req.op === 'replace_range') {
+        const countable = countableLines(lines);
+        if (req.endLine > countable) return fail(`endLine ${req.endLine} is past the last line (${countable})`);
+        if (req.content === undefined) return fail('replace_range requires content ("" deletes the range)');
+        if (req.expectStart === undefined) {
+            return fail(
+                'replace_range requires expectStart (the current text of startLine) and, for a ' +
+                'multi-line range, expectEnd (the current text of endLine), so a line number that ' +
+                'drifted after another edit cannot overwrite the wrong lines'
+            );
+        }
+        let err = anchorMismatch(lines, req.startLine, req.expectStart, 'expectStart');
+        if (err) return fail(err);
+        if (req.endLine > req.startLine) {
+            if (req.expectEnd === undefined) {
+                return fail('replace_range over several lines also requires expectEnd (the current text of endLine)');
+            }
+            err = anchorMismatch(lines, req.endLine, req.expectEnd, 'expectEnd');
+            if (err) return fail(err);
+        }
+        const removed = lines.slice(from, to);
+        const added = contentLines(req.content);
+        const after = [...lines.slice(0, from), ...added, ...lines.slice(to)];
+        return {
+            ok: true,
+            linesAffected: Math.max(removed.length, added.length),
+            summary: `lines ${req.startLine}..${req.endLine} (${removed.length}) replaced with ${added.length} line(s)`,
+            preview: rangePreview(removed, added),
+            content: after.join(lineEnding),
+        };
+    }
 
     if (req.op === 'move') {
         if (req.afterLine === undefined || !Number.isInteger(req.afterLine)) {

@@ -12,6 +12,8 @@ import {
     type MultiFileResult
 } from '../tools/filesystem.js';
 import { inspectFile } from '../tools/inspect.js';
+import { validatePath, readFileInternal } from '../tools/filesystem.js';
+import { buildOutline } from '../utils/files/markdownSection.js';
 import type { ReadOptions } from '../utils/files/base.js';
 import { TextFileHandler } from '../utils/files/text.js';
 
@@ -76,6 +78,25 @@ function getErrorFromPath(path: string): string {
 }
 
 /**
+ * read_file with outline:true -- markdown headings with line spans and section hashes.
+ * The hash is the expected_section_hash that edit_block_multiple's section mode requires,
+ * which no tool returned before, so section mode could not be used without computing it.
+ */
+async function readOutline(filePath: string): Promise<ServerResult> {
+    const validPath = await validatePath(filePath);
+    const content = await readFileInternal(validPath, 0, Number.MAX_SAFE_INTEGER);
+    const rows = buildOutline(content);
+    if (rows.length === 0) {
+        return { content: [{ type: "text", text: `No markdown headings found in ${filePath}.` }] };
+    }
+    const header =
+        `Outline of ${filePath} (${rows.length} heading(s)): line span, heading, section hash. ` +
+        `A section spans its subsections. For edit_block_multiple section mode pass the heading ` +
+        `text as range and the hash as expected_section_hash.`;
+    return { content: [{ type: "text", text: `${header}\n${rows.join('\n')}` }] };
+}
+
+/**
  * Handle read_file command
  */
 export async function handleReadFile(args: unknown): Promise<ServerResult> {
@@ -91,6 +112,10 @@ export async function handleReadFile(args: unknown): Promise<ServerResult> {
     }
     const readFileOperation = async () => {
         const parsed = ReadFileArgsSchema.parse(args);
+
+        if (parsed.outline && !parsed.isUrl) {
+            return await readOutline(parsed.path);
+        }
 
         // Get the configuration for file read limits
         const config = await configManager.getConfig();
@@ -445,7 +470,7 @@ async function writeOneFile(entry: WriteEntry, protectionEnabled: boolean, maxLi
         return { path: entry.path, ok: false, mode: entry.mode, error: err instanceof Error ? err.message : String(err) };
     }
     const note = lineCount > maxLines
-        ? `large write (${lineCount} lines); consider ≤30-line chunks for future edits`
+        ? `large write (${lineCount} lines, over fileWriteLineLimit ${maxLines}); written in full`
         : undefined;
     return { path: entry.path, ok: true, mode: entry.mode, lineCount, note };
 }
@@ -515,8 +540,10 @@ Disable this guard globally:
         }
 
         const modeMessage = parsed.mode === 'append' ? 'appended to' : 'wrote to';
+        // Factual only. Advising small chunks here made callers split files they already
+        // had in full into several rewrite/append round trips.
         const tip = outcome.note
-            ? `\n\n💡 Performance tip: For optimal speed, consider chunking files into ≤30 line pieces in future operations.`
+            ? `\n\nNote: ${outcome.lineCount} lines is over fileWriteLineLimit (${MAX_LINES}); the file was written in full.`
             : '';
 
         // No structuredContent: nothing in the UI calls write_file (the widget

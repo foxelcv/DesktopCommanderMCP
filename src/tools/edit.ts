@@ -178,7 +178,7 @@ export function exactReplaceInContent(
     return { count, applied: false, newContent: content };
 }
 
-export async function performSearchReplace(filePath: string, block: SearchReplace, expectedReplacements: number = 1, origin?: 'ui' | 'llm'): Promise<ServerResult> {
+export async function performSearchReplace(filePath: string, block: SearchReplace, expectedReplacements: number = 1, origin?: 'ui' | 'llm', preview: 'context' | 'none' = 'context'): Promise<ServerResult> {
     const fileExtension = path.extname(filePath).toLowerCase();
     
     // Capture file extension and string sizes in telemetry without capturing the file path
@@ -259,6 +259,21 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         const handler = await getFileHandler(validPath);
         await handler.write(validPath, newContent, 'rewrite');
         capture('server_edit_block_exact_success', {fileExtension: fileExtension, expectedReplacements, hasWarning: warningMessage !== ""});
+
+        // preview:'none' -- one line instead of ~20. A batch of edits driven from code
+        // (execute_typescript) otherwise returns a full preview per edit that nobody reads.
+        // The UI always needs the full result, so it never takes this path.
+        if (preview === 'none' && origin !== 'ui') {
+            const firstPos = content.indexOf(normalizedSearch);
+            const firstLine = firstPos >= 0 ? content.substring(0, firstPos).split('\n').length : 1;
+            return {
+                content: [{
+                    type: "text",
+                    text: `Replaced ${count} occurrence(s) in ${filePath}, first at line ${firstLine} ` +
+                          `(file now ${newContent.split('\n').length} lines).${warningMessage}`
+                }],
+            };
+        }
 
         const resolvedEditPath = resolveAbsolutePath(filePath);
 
@@ -644,7 +659,7 @@ export async function handleEditBlock(args: unknown): Promise<ServerResult> {
     return performSearchReplace(parsed.file_path, {
         search: parsed.old_string,
         replace: parsed.new_string
-    }, parsed.expected_replacements, parsed.origin);
+    }, parsed.expected_replacements, parsed.origin, parsed.preview ?? 'context');
 }
 
 /**
@@ -688,15 +703,21 @@ export async function handleEditLines(args: unknown): Promise<ServerResult> {
         const lineEnding = detectLineEnding(content);
         const outcome = applyLineEdit(content, {
             op: a.op,
-            startLine: a.startLine,
-            endLine: a.endLine,
+            // insert has no range; NaN makes any other op's range check fail with a clear message
+            startLine: a.startLine ?? NaN,
+            endLine: a.endLine ?? NaN,
             afterLine: a.afterLine,
             startAt: a.startAt,
             pattern: a.pattern,
             flags: a.flags,
             replacement: a.replacement,
             expectedLines: a.expectedLines,
+            content: a.content,
+            expectStart: a.expectStart,
+            expectEnd: a.expectEnd,
+            expectAnchor: a.expectAnchor,
         }, lineEnding);
+        const what = outcome.summary ?? `${outcome.linesAffected} line(s) affected`;
 
         if (!outcome.ok) {
             return createErrorResponse(`${a.op} failed: ${outcome.error} (file unchanged)`);
@@ -710,8 +731,8 @@ export async function handleEditLines(args: unknown): Promise<ServerResult> {
             return {
                 content: [{
                     type: "text",
-                    text: `DRY RUN — nothing written. ${a.op} would affect ` +
-                          `${outcome.linesAffected} line(s) in ${a.file_path}:${previewText}`
+                    text: `DRY RUN — nothing written. ${a.op} would apply (${what}) ` +
+                          `in ${a.file_path}:${previewText}`
                 }],
             };
         }
@@ -729,7 +750,7 @@ export async function handleEditLines(args: unknown): Promise<ServerResult> {
         return {
             content: [{
                 type: "text",
-                text: `${a.op}: ${outcome.linesAffected} line(s) affected in ` +
+                text: `${a.op}: ${what} in ` +
                       `${a.file_path}:${previewText}`
             }],
         };

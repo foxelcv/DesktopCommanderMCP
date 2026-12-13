@@ -172,6 +172,8 @@ export const ReadFileArgsSchema = z.object({
   sheet: z.string().optional(),  // String only for MCP client compatibility (Cursor doesn't support union types in JSON Schema)
   range: z.string().optional(),
   options: z.record(z.any()).optional(),
+  // Markdown heading outline with line spans and section hashes, instead of the content.
+  outline: z.boolean().optional(),
   // Whether the call came from the file-preview UI (refresh/navigation) or the
   // LLM. 'ui' calls are excluded from tool-call telemetry; see isUiOriginCall
   // in server.ts.
@@ -316,6 +318,9 @@ export const EditBlockArgsSchema = z.object({
   range: z.string().optional(),
   content: z.any().optional(),
   options: z.record(z.any()).optional(),
+  // Text replacement result: 'context' (default) shows ~10 lines around the change;
+  // 'none' returns one line, for batches where the preview is only noise.
+  preview: z.enum(['context', 'none']).optional(),
   // 'ui' when fired by the file-preview UI, else 'llm'. 'ui' calls are
   // excluded from tool-call telemetry; see isUiOriginCall in server.ts.
   origin: z.enum(['ui', 'llm']).optional(),
@@ -335,9 +340,10 @@ export const EditBlockArgsSchema = z.object({
 // here is ever parsed by a shell.
 export const EditLinesArgsSchema = z.object({
   file_path: z.string(),
-  op: z.enum(['move', 'renumber', 'replace_pattern']),
-  startLine: z.number().int().min(1),
-  endLine: z.number().int().min(1),
+  op: z.enum(['move', 'renumber', 'replace_pattern', 'replace_range', 'insert']),
+  // Required by every op except insert, which uses afterLine alone.
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
   // move
   afterLine: z.number().int().min(0).optional(),
   // renumber
@@ -347,6 +353,14 @@ export const EditLinesArgsSchema = z.object({
   flags: z.string().optional(),
   replacement: z.string().optional(),
   expectedLines: z.number().int().min(0).optional(),
+  // replace_range / insert: new text ("" deletes the range in replace_range)
+  content: z.string().optional(),
+  // Anchors: the current text of the boundary lines, so a drifted line number is refused.
+  // replace_range: expectStart (startLine) and, for several lines, expectEnd (endLine).
+  // insert: expectAnchor (line afterLine; not needed when afterLine is 0).
+  expectStart: z.string().optional(),
+  expectEnd: z.string().optional(),
+  expectAnchor: z.string().optional(),
   // Preview without writing. Same code path as the real edit, so what it shows is
   // what a subsequent write produces.
   dry_run: z.boolean().optional().default(false),

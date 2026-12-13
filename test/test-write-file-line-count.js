@@ -37,13 +37,13 @@ export default async function runTests() {
 
     const atLimit = await write('at-limit.txt', numbered(limit).join('\n') + '\n');
     check(
-      atLimit.includes(`(${limit} lines)`) && !atLimit.includes('Performance tip'),
+      atLimit.includes(`(${limit} lines)`) && !atLimit.includes('fileWriteLineLimit'),
       `${limit} lines ending in a newline: "(${limit} lines)" and no performance note, got ${JSON.stringify(atLimit.slice(0, 90))}`
     );
 
     const overLimit = await write('over-limit.txt', numbered(limit + 1).join('\n') + '\n');
     check(
-      overLimit.includes(`(${limit + 1} lines)`) && overLimit.includes('Performance tip'),
+      overLimit.includes(`(${limit + 1} lines)`) && overLimit.includes('fileWriteLineLimit'),
       `${limit + 1} lines ending in a newline: "(${limit + 1} lines)" and the performance note, got ${JSON.stringify(overLimit.slice(0, 90))}`
     );
 

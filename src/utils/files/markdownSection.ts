@@ -185,3 +185,33 @@ export function hashSectionBody(lines: string[], range: SectionRange): string {
     const body = lines.slice(range.bodyStart, range.bodyEnd).join('\n');
     return 'sha256:' + createHash('sha256').update(body, 'utf8').digest('hex');
 }
+
+/**
+ * One line per heading: its 1-based line span, the heading as written, and the section
+ * hash that section mode requires as expected_section_hash.
+ *
+ * Section mode went unused in real sessions because nothing ever returned this hash: a
+ * caller would have had to compute sha256 itself. The outline is computed with the same
+ * findHeadings / resolveSection / hashSectionBody calls the edit path uses, so the hash it
+ * shows is exactly the one the edit checks. A heading that occurs more than once is marked
+ * instead of hashed, because section mode refuses an ambiguous heading anyway.
+ */
+export function buildOutline(content: string): string[] {
+    const lines = splitLines(content);
+    const headings = findHeadings(lines);
+    // A final line break does not start another line, so it never extends a span.
+    const lastLine = lines.length > 0 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+    const counts = new Map<string, number>();
+    for (const h of headings) counts.set(h.normalized, (counts.get(h.normalized) ?? 0) + 1);
+
+    return headings.map((h, i) => {
+        const range = resolveSection(lines, headings, i);
+        const start = h.lineIndex + 1;
+        const end = Math.max(start, Math.min(range.bodyEnd, lastLine));
+        const span = end > start ? `L${start}-${end}` : `L${start}`;
+        const tail = (counts.get(h.normalized) ?? 0) > 1
+            ? '(heading not unique: section mode cannot target it)'
+            : hashSectionBody(lines, range);
+        return `${'  '.repeat(h.level - 1)}${span}  ${h.raw.trim()}  ${tail}`;
+    });
+}

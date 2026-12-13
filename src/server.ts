@@ -395,6 +395,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - offset: -20               → Last 20 lines  
                         - offset: -5, length: 10    → Last 5 lines (length ignored)
                         
+                        OUTLINE (markdown): outline: true returns, instead of the content, one line per heading:
+                        its line span, the heading, and the section hash that section mode (edit_block /
+                        edit_block_multiple) requires as expected_section_hash. Duplicate headings are marked.
+                        
                         Performance optimizations:
                         - Large files with negative offsets use reverse reading for efficiency
                         - Large files with deep positive offsets use byte estimation
@@ -475,10 +479,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         PDF creation is handled by the dedicated write_pdf tool.
                         Existing DOCX content can be edited with edit_block. New DOCX files can be created here; markdown headings (#, ##, ###) are converted to styled DOCX paragraphs.
 
-                        CHUNKED WRITES:
-                        - Repeated calls with mode='rewrite' followed by mode='append' are supported for longer files.
-                        - Chunks of roughly 25-30 lines minimize latency when writing long text, multiple files, documentation, code, or configuration files.
-                        - Files over 50 lines are still written successfully but may generate performance notes.
+                        LONG FILES:
+                        - Write a file you already have in full in ONE call. Splitting it into small rewrite/append
+                          chunks only adds round trips.
+                        - Writes over the fileWriteLineLimit setting (default 50 lines) still succeed in full; the
+                          result just notes the size.
+                        - mode='rewrite' followed by mode='append' remains available for content produced in parts.
                         - For continuation after a partial write, the existing file state can be inspected before appending the remaining content.
 
                         EXISTING FILES (overwrite protection):
@@ -960,6 +966,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - old_string: Text to replace
                         - new_string: Replacement text
                         - expected_replacements: Optional number of replacements (default: 1)
+                        - preview: Optional. 'none' returns one line instead of ~20 lines of context.
+                        Several edits, in one file or many, belong in ONE edit_block_multiple call (atomic per
+                        file), not in a loop of edit_block calls, including inside execute_typescript.
 
                         DOCX FILES (.docx) - XML Find/Replace mode:
                         Takes same parameters as text files (old_string, new_string, expected_replacements).
@@ -991,8 +1000,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         (body lines joined with LF, heading line excluded), prefixed "sha256:". It is
                         optimistic concurrency control - if the section changed since you read it, the edit
                         fails loudly and writes ZERO bytes rather than clobbering the newer content. Omitting
-                        it fails with missing_section_hash. Obtain it by hashing the body you just read, or
-                        send one call with a placeholder hash: the resulting stale_section error names the
+                        it fails with missing_section_hash. Get it from read_file with outline: true, which
+                        lists every heading with its hash. A call with a placeholder hash also works: the resulting stale_section error names the
                         actual hash, then retry with it.
 
                         A heading matching 0 times or 2+ times NEVER falls through to a guess: 0 matches fails
@@ -1069,6 +1078,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                           edits are in the same file or spread across several files.
                         - Refactors, renames, or applying a reviewed list of changes to many
                           spots at once.
+                        - Inside execute_typescript as well: one call with every edit, never a loop of
+                          edit_block. A loop writes once per edit, so a failure halfway leaves the file
+                          half-edited, and each success returns a long preview.
                         Each edit_block call is a full model turn; batching collapses N
                         round-trips into one.
 
@@ -1092,7 +1104,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - SECTION MODE (see edit_block for the full contract): sections are located by
                           heading against a single read, then spliced back-to-front so an earlier rewrite
                           cannot shift a later section's boundary. expected_section_hash is REQUIRED per
-                          section edit; a stale or missing hash, an unknown or duplicate heading, or a
+                          section edit (read_file with outline: true lists it for every heading); a stale or missing hash, an unknown or duplicate heading, or a
                           heading overlapping one of its own subheadings all fail before any byte is written.
                         - For Excel or DOCX edits use edit_block per file; to CREATE files use
                           write_multiple_files.
@@ -1115,7 +1127,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 name: "edit_lines",
                 description: `
                         Restructure LINES of a text file: move a block, resequence a numbered
-                        list, or apply one regex per line over a bounded range.
+                        list, apply one regex per line over a bounded range, or replace / insert a
+                        block addressed by line number.
 
                         USE THIS INSTEAD OF start_process for any of those. Doing them through
                         PowerShell/Python means your content passes through a shell, where
@@ -1124,7 +1137,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         edit. Arguments here arrive over MCP and are written directly, so
                         backticks, fenced code blocks, CJK text and emoji are just bytes.
 
-                        THREE OPS, all taking file_path + startLine + endLine (1-based, inclusive):
+                        FIVE OPS. All but insert take file_path + startLine + endLine (1-based, inclusive):
 
                         op: "move" — relocate lines startLine..endLine
                         - afterLine: destination in ORIGINAL line numbers; the block lands right
@@ -1148,13 +1161,26 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - The "m" and "s" flags are rejected: the pattern is applied per line, so
                           multiline/dotAll would make the range boundaries meaningless.
 
+                        op: "replace_range" — replace lines startLine..endLine with content
+                        - content: the new text (one trailing line break is ignored; "" deletes the range)
+                        - expectStart: REQUIRED, the current text of startLine; expectEnd: REQUIRED when
+                          endLine > startLine, the current text of endLine (trailing whitespace ignored).
+                          A mismatch writes ZERO bytes and says where that text is now if it moved nearby.
+                        - Use it for a block you would otherwise have to quote in full as old_string.
+
+                        op: "insert" — add content after a line (no startLine/endLine)
+                        - afterLine: 0 = top of file; inserting after the last line keeps the final newline
+                        - content: the new text
+                        - expectAnchor: REQUIRED unless afterLine is 0, the current text of line afterLine.
+
                         dry_run: true previews through the same code path that performs the write,
                         so the preview is what you would get. Prefer it when unsure of a range.
 
                         WHEN NOT TO USE THIS: replacing a specific known string is edit_block's
                         job (it has fuzzy-match diagnostics this tool does not). Rewriting a whole
                         markdown section by heading is edit_block's section mode. This tool is for
-                        when the change is about WHERE lines sit or how they are sequenced.
+                        when the change is about WHERE lines sit, how they are sequenced, or a block
+                        that is easiest to address by line number.
 
                         Line numbers are read from the file as it is NOW: read_file first, and if
                         another edit lands in between, re-read rather than reusing old numbers.
