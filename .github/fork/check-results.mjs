@@ -1,0 +1,41 @@
+// Fork only: decides whether a test run passes, given the failures already known
+// on the working branch (known-failures.json).
+//
+//   node .github/fork/check-results.mjs <results.json>
+//
+// Exits 1 when the results are missing or empty, when a test file fails that is
+// not listed for this platform, or when a listed one fails in another way: the
+// last line of its output must be exactly the one recorded. A listed file that
+// passes only gets a warning, so that its entry can be removed.
+import { appendFileSync, readFileSync } from 'node:fs';
+
+const stripColors = (text) => text.replace(/\u001b\[[0-9;]*m/g, '');
+const lastLine = (text) => stripColors(text ?? '').trimEnd().split('\n').at(-1).trim();
+
+const results = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const known = JSON.parse(readFileSync(new URL('./known-failures.json', import.meta.url), 'utf8'));
+const listed = known[results.platform] ?? [];
+
+const lines = [];
+let failed = false;
+if (!results.files?.length) {
+  failed = true;
+  lines.push('❌ No test ran');
+}
+for (const file of results.files ?? []) {
+  const entry = listed.find(({ path }) => path === file.path);
+  if (file.success) {
+    if (entry) lines.push(`⚠️ ${file.path} passes now: remove it from known-failures.json`);
+  } else if (entry && lastLine(file.outputTail) === entry.output) {
+    lines.push(`🟡 Known failure: ${file.path}. ${entry.reason}`);
+  } else {
+    failed = true;
+    lines.push(`❌ ${entry ? 'Fails in a new way' : 'New failure'}: ${file.path}. Last line: ${lastLine(file.outputTail)}`);
+  }
+}
+const passed = (results.files ?? []).filter(({ success }) => success).length;
+lines.unshift(`${passed} of ${results.files?.length ?? 0} test files passed (${results.platform})`);
+
+console.log(lines.join('\n'));
+if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.map((line) => `- ${line}`).join('\n')}\n`);
+process.exit(failed ? 1 : 0);
