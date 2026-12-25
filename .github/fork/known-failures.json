@@ -2,17 +2,17 @@
   "linux": [
     {
       "path": "test/test-process-exit.js",
-      "output": "❌ 1 of 11 failed: a killed process is reported with its signal",
+      "failure": "❌ 1 of 11 failed: a killed process is reported with its signal",
       "reason": "A process ended by a signal is also reported as FAILED (exit code null). A real defect on the working branch, not fixed yet."
     },
     {
       "path": "test/test-ps-cjk-and-redcheck.js",
-      "output": "3 FAILED",
+      "failure": "3 FAILED",
       "reason": "Runs PowerShell cmdlets in the default shell, which is bash on Linux."
     },
     {
       "path": "test/test-ps-error-visibility-e2e.js",
-      "output": "6 FAILED",
+      "failure": "6 FAILED",
       "reason": "Runs PowerShell cmdlets in the default shell, which is bash on Linux."
     }
   ],
