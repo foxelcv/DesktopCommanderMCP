@@ -53,12 +53,17 @@ jobs:
         run: npm ci
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # The runner's own exit code is 1 for known failures too, so the next step decides
+      # The runner's own exit code is 1 for known failures too, so the next step decides.
+      # test-review-post-context.js imports test-ci-review.js: with both in one run the
+      # runner credits the first one's results to the second, so it runs alone below.
       - name: Test
         shell: bash
-        run: node test/run-all-tests.js --no-build --without-timed --shard ${{ matrix.shard }}/4 --out test-results/suite || true
+        run: node test/run-all-tests.js --no-build --without-timed --skip test-review-post-context.js --shard ${{ matrix.shard }}/4 --out test-results/suite || true
       - name: Check the results
         run: node .github/fork/check-results.mjs test-results/suite/results.json
+      - name: Test the file that must run alone
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: node test/run-all-tests.js --no-build --out test-results/alone test-review-post-context.js
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@v7

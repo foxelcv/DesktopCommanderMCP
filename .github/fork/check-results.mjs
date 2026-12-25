@@ -6,14 +6,18 @@
 // Exits 1 when the results are missing or empty, when a test file fails that is
 // not listed for this platform, or when a listed one fails in another way: its
 // signature must be exactly the one recorded. The signature is the names of the
-// failed tests in a node:test file, and the last line of output in any other.
+// failed tests in a node:test file; in any other, the lines that start with ✗ or
+// FAIL in the end of its output, or else its last line. Numbers become N, since
+// process ids change with each run.
 // A listed file that passes only gets a warning, so that its entry can be removed.
 import { appendFileSync, readFileSync } from 'node:fs';
 
 const stripColors = (text) => text.replace(/\u001b\[[0-9;]*m/g, '');
 const failedTests = (file) => (file.tests ?? []).filter(({ status }) => status === 'failed');
-const signature = (file) => failedTests(file).map(({ name }) => name).join(' | ')
-  || stripColors(file.outputTail ?? '').trimEnd().split('\n').at(-1).trim();
+const outputLines = (file) => stripColors(file.outputTail ?? '').trimEnd().split('\n').map((line) => line.trim());
+const signature = (file) => (failedTests(file).map(({ name }) => name).join(' | ')
+  || outputLines(file).filter((line) => /^(✗|FAIL\b)/.test(line)).join(' | ')
+  || outputLines(file).at(-1)).replace(/\d+/g, 'N');
 
 const results = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const known = JSON.parse(readFileSync(new URL('./known-failures.json', import.meta.url), 'utf8'));
