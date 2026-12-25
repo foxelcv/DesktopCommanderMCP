@@ -26,11 +26,5 @@
       "reason": "On GitHub's Ubuntu only one of the two desktop stand-in processes is found. Cause not known. Passes on other Linux machines."
     }
   ],
-  "win32": [
-    {
-      "path": "test/test-release-alpha-promotion.js",
-      "failure": "GitHub workflow skip flag is opt-in and build/release checks remain mandatory",
-      "reason": "Reads release.yml with LF line endings, but git checks it out with CRLF on GitHub's Windows."
-    }
-  ]
+  "win32": []
 }

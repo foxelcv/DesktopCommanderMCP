@@ -43,6 +43,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # git checks files out with CRLF here, and test-release-alpha-promotion.js
+      # matches this file line by line with LF.
+      - name: Give release.yml LF line endings (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: sed -i 's/\r$//' .github/workflows/release.yml
       # As in tests.yml: the PDF tests run Chrome with its sandbox on
       - name: Let Chrome's sandbox start (Linux)
         if: runner.os == 'Linux'
