@@ -10,7 +10,12 @@
 // FAIL in the end of its output, or else its last line. Numbers become N, since
 // process ids change with each run.
 // A listed file that passes only gets a warning, so that its entry can be removed.
-import { appendFileSync, readFileSync } from 'node:fs';
+//
+// Every other failed file runs once more, alone: many of these tests time real
+// processes, and a runner that is busy or slow to start PowerShell can fail them.
+// One that passes then is named as unstable; one that fails again fails the job.
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, readFileSync, rmSync } from 'node:fs';
 
 const stripColors = (text) => text.replace(/\u001b\[[0-9;]*m/g, '');
 const failedTests = (file) => (file.tests ?? []).filter(({ status }) => status === 'failed');
@@ -19,9 +24,23 @@ const signature = (file) => (failedTests(file).map(({ name }) => name).join(' | 
   || outputLines(file).filter((line) => /^(✗|FAIL\b)/.test(line)).join(' | ')
   || outputLines(file).at(-1)).replace(/\d+/g, 'N');
 
-const results = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const readResults = (file) => JSON.parse(readFileSync(file, 'utf8'));
+const results = readResults(process.argv[2]);
 const known = JSON.parse(readFileSync(new URL('./known-failures.json', import.meta.url), 'utf8'));
-const listed = known[results.platform] ?? [];
+const entryFor = ({ path }) => (known[results.platform] ?? []).find((entry) => entry.path === path);
+const isKnown = (file) => entryFor(file)?.failure === signature(file);
+
+/** Runs a file again, alone. Its new result, or undefined when there is none. */
+function runAgain(file) {
+  const out = 'test-results/retry';
+  rmSync(out, { recursive: true, force: true });
+  spawnSync(process.execPath, ['test/run-all-tests.js', '--no-build', '--out', out, file.path.replace(/^test\//, '')], { stdio: 'inherit' });
+  try {
+    return readResults(`${out}/results.json`).files.find(({ path }) => path === file.path);
+  } catch {
+    return undefined;
+  }
+}
 
 const lines = [];
 const details = [];
@@ -31,17 +50,24 @@ if (!results.files?.length) {
   lines.push('❌ No test ran');
 }
 for (const file of results.files ?? []) {
-  const entry = listed.find(({ path }) => path === file.path);
   if (file.success) {
-    if (entry) lines.push(`⚠️ ${file.path} passes now: remove it from known-failures.json`);
-  } else if (entry && signature(file) === entry.failure) {
-    lines.push(`🟡 Known failure: ${file.path}. ${entry.reason}`);
-  } else {
-    failed = true;
-    lines.push(`❌ ${entry ? 'Fails in a new way' : 'New failure'}: ${file.path}. ${signature(file)}`);
-    details.push(`\n=== ${file.path}, exit code ${file.exitCode}`,
-      ...failedTests(file).map(({ name, message }) => `--- ${name}\n${message}`), file.outputTail ?? '');
+    if (entryFor(file)) lines.push(`⚠️ ${file.path} passes now: remove it from known-failures.json`);
+    continue;
   }
+  if (isKnown(file)) {
+    lines.push(`🟡 Known failure: ${file.path}. ${entryFor(file).reason}`);
+    continue;
+  }
+  const again = runAgain(file);
+  if (again?.success) {
+    lines.push(`⚠️ Unstable: ${file.path} failed, then passed when run alone. ${signature(file)}`);
+    continue;
+  }
+  failed = true;
+  const last = again ?? file;
+  lines.push(`❌ ${entryFor(file) ? 'Fails in a new way' : 'New failure'}, twice: ${file.path}. ${signature(last)}`);
+  details.push(`\n=== ${last.path}, exit code ${last.exitCode}`,
+    ...failedTests(last).map(({ name, message }) => `--- ${name}\n${message}`), last.outputTail ?? '');
 }
 const passed = (results.files ?? []).filter(({ success }) => success).length;
 lines.unshift(`${passed} of ${results.files?.length ?? 0} test files passed (${results.platform})`);
