@@ -1,0 +1,73 @@
+# Fork only: builds and tests every pull request to the fork's working branch.
+# Upstream's tests.yml can't do this here: it runs only for upstream's maintainers.
+# Known failures are listed in .github/fork/known-failures.json and still run;
+# any other failure fails the job (.github/fork/check-results.mjs).
+name: Fork tests
+
+on:
+  pull_request:
+    branches: [feat/batch-process-and-edit-tools]
+  # The working branch itself: the baseline to compare a pull request with
+  push:
+    branches: [feat/batch-process-and-edit-tools]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.shard }}/4)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        shard: [1, 2, 3, 4]
+    env:
+      DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # Some tests read earlier commits, as in tests.yml
+          fetch-depth: 0
+      - name: Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # As in tests.yml: the PDF tests run Chrome with its sandbox on
+      - name: Let Chrome's sandbox start (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # npm ci also builds (the prepare script). The read-only token is for
+      # @vscode/ripgrep's download, which GitHub refuses to anonymous runners.
+      - name: Install and build
+        run: npm ci
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # The runner's own exit code is 1 for known failures too, so the next step decides.
+      # test-review-post-context.js imports test-ci-review.js: with both in one run the
+      # runner credits the first one's results to the second, so it runs alone below.
+      - name: Test
+        shell: bash
+        run: node test/run-all-tests.js --no-build --without-timed --skip test-review-post-context.js --shard ${{ matrix.shard }}/4 --out test-results/suite || true
+      - name: Check the results
+        run: node .github/fork/check-results.mjs test-results/suite/results.json
+      - name: Test the file that must run alone
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: node test/run-all-tests.js --no-build --out test-results/alone test-review-post-context.js
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.shard }}
+          path: test-results/
+          retention-days: 14
