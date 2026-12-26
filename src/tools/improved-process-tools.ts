@@ -1720,6 +1720,7 @@ export async function interactWithProcessLines(args: unknown, maxWaitMs: number 
   let sentCount = 0;
   let aborted = false;
   let abortReason = '';
+  let settleCutShort = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -1728,7 +1729,7 @@ export async function interactWithProcessLines(args: unknown, maxWaitMs: number 
     const useDelay = typeof line.delay_after_ms === 'number';
     const re = compile(line.wait_for ?? default_wait_for);
 
-    if (i > 0 && Date.now() >= callDeadline) {
+    if (settleCutShort || (i > 0 && Date.now() >= callDeadline)) {
       aborted = true;
       abortReason = `Stopped before line ${i + 1}: this call reached its ${maxWaitMs}ms wait ceiling. Send the remaining ${lines.length - i} line(s) in another interact_with_process_lines call.`;
       break;
@@ -1841,8 +1842,13 @@ export async function interactWithProcessLines(args: unknown, maxWaitMs: number 
     }
 
     // Let stdout/stdin settle before the next send.
-    // Bounded by the call's ceiling too; the check before the next send reports it
-    if (i < lines.length - 1 && settle_ms > 0) await sleep(Math.max(0, Math.min(settle_ms, callDeadline - Date.now())));
+    // Bounded by the call's ceiling too; the check before the next send reports it.
+    // That check can't go by the clock alone: a timer may fire up to 1 ms early.
+    if (i < lines.length - 1 && settle_ms > 0) {
+      const budget = Math.max(0, callDeadline - Date.now());
+      settleCutShort = settle_ms > budget;
+      await sleep(Math.min(settle_ms, budget));
+    }
   }
 
   // Final state + aggregated output.
